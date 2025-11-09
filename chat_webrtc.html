@@ -1,0 +1,296 @@
+<!--
+chat_webrtc.html
+Um único arquivo HTML que cria um micro-site de "conversa/timeline" (estilo Twitter) usando WebRTC DataChannels para trocar posts em P2P.
+
+COMO FUNCIONA (resumido):
+- Cada cliente abre este arquivo no navegador.
+- Para que os pares se conectem, é necessário um *signaling server* WebSocket simples (troca de ofertas/answers/ICE).
+- Abaixo está um servidor Node.js mínimo (use `npm init` e `npm i ws`) — execute em um servidor acessível (Glitch/Replit/Heroku ou sua máquina com ngrok).
+
+Servidor Node.js de sinalização (salve como signaling-server.js):
+
+```js
+// signaling-server.js (Node.js)
+// Uso: node signaling-server.js
+const WebSocket = require('ws');
+const wss = new WebSocket.Server({ port: 3000 });
+// Mapa roomId -> Set of sockets
+const rooms = new Map();
+
+wss.on('connection', (ws) => {
+  ws.on('message', (raw) => {
+    try {
+      const msg = JSON.parse(raw);
+      const { type, room, payload } = msg;
+      if (!room) return;
+      if (!rooms.has(room)) rooms.set(room, new Set());
+      if (type === 'join') {
+        ws.room = room;
+        rooms.get(room).add(ws);
+        // inform others someone entrou (opcional)
+      } else {
+        // repassar a mensagem para os outros sockets na mesma sala
+        const peers = Array.from(rooms.get(room) || []);
+        peers.forEach(peer => {
+          if (peer !== ws && peer.readyState === WebSocket.OPEN) {
+            peer.send(JSON.stringify({ type, payload }));
+          }
+        });
+      }
+    } catch (e) {
+      console.error('Invalid message', e);
+    }
+  });
+  ws.on('close', () => {
+    if (ws.room && rooms.has(ws.room)) {
+      rooms.get(ws.room).delete(ws);
+      if (rooms.get(ws.room).size === 0) rooms.delete(ws.room);
+    }
+  });
+});
+
+console.log('Signaling server running on ws://localhost:3000');
+```
+
+Subir esse servidor em um host público (ou usar ngrok para tunelar) e copie o URL WebSocket (ex: wss://meu-servidor.example/ws ou ws://seu-ip:3000).
+
+No HTML abaixo substitua `SIGNALING_SERVER` pela URL do servidor WebSocket.
+
+-->
+
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Conversa P2P — Mini-Twitter (WebRTC)</title>
+  <style>
+    :root{--bg:#0f1720;--card:#0b1220;--accent:#1d9bf0;--muted:#94a3b8;--text:#e6eef8}
+    *{box-sizing:border-box;font-family:Inter,system-ui,Segoe UI,Roboto,Arial}
+    body{margin:0;background:linear-gradient(180deg,var(--bg),#071022);color:var(--text);min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px}
+    .app{width:100%;max-width:980px;background:linear-gradient(180deg,rgba(255,255,255,0.02),transparent);border-radius:12px;display:grid;grid-template-columns:320px 1fr;gap:20px;padding:18px}
+    .panel{background:rgba(255,255,255,0.03);padding:14px;border-radius:10px}
+    header{display:flex;gap:12px;align-items:center}
+    header h1{font-size:18px;margin:0}
+    label{display:block;font-size:13px;color:var(--muted);margin-top:8px}
+    input,button,textarea,select{width:100%;padding:8px 10px;border-radius:8px;background:transparent;border:1px solid rgba(255,255,255,0.06);color:var(--text);outline:none}
+    .controls{display:flex;gap:8px;margin-top:10px}
+    .feed{max-height:65vh;overflow:auto;margin-top:12px;display:flex;flex-direction:column;gap:10px}
+    .post{background:linear-gradient(180deg, rgba(255,255,255,0.02), rgba(255,255,255,0.01));padding:10px;border-radius:8px;border:1px solid rgba(255,255,255,0.02)}
+    .post .meta{font-size:12px;color:var(--muted);margin-bottom:6px}
+    .compose{display:flex;flex-direction:column;gap:8px}
+    .big{grid-column:1 / -1}
+    .status{font-size:13px;color:var(--muted);margin-top:8px}
+    .peers{font-size:13px;color:var(--muted);margin-top:6px}
+    .small{font-size:12px;padding:6px}
+    .btn{background:var(--accent);border:none;color:#fff;cursor:pointer}
+    .btn.secondary{background:transparent;border:1px solid rgba(255,255,255,0.06)}
+    footer{font-size:12px;color:var(--muted);margin-top:10px}
+  </style>
+</head>
+<body>
+  <div class="app" role="application">
+    <aside class="panel">
+      <header>
+        <div style="width:46px;height:46px;background:linear-gradient(45deg,var(--accent),#6fc3ff);border-radius:8px"></div>
+        <div>
+          <h1>Conversa P2P</h1>
+          <div class="small">Mini-Twitter P2P — posts via WebRTC</div>
+        </div>
+      </header>
+
+      <div style="margin-top:12px">
+        <label>Sala (room id)</label>
+        <input id="roomId" placeholder="ex: minha-sala-1" value="sala-publica" />
+        <label>Seu nome (aparecerá nos posts)</label>
+        <input id="username" placeholder="Seu nome" value="Visitante" />
+
+        <div class="controls">
+          <button id="joinBtn" class="btn">Entrar / Criar sala</button>
+          <button id="leaveBtn" class="btn secondary">Sair</button>
+        </div>
+
+        <div class="status" id="status">Status: desconectado</div>
+        <div class="peers" id="peers">Peers: 0</div>
+
+        <hr style="margin:12px 0;border:none;border-top:1px solid rgba(255,255,255,0.02)" />
+        <div style="font-size:13px;color:var(--muted)">Configurações de sinalização</div>
+        <label>URL do signaling (WebSocket)</label>
+        <input id="signalUrl" placeholder="ws://localhost:3000" value="ws://localhost:3000" />
+        <div style="font-size:12px;color:var(--muted);margin-top:8px">OBS: Suba o servidor de sinalização (no arquivo top deste HTML) e coloque o URL aqui.</div>
+      </div>
+
+      <footer>
+        <div>Instruções rápidas:</div>
+        <ol style="padding-left:18px;margin:6px 0 0 0;color:var(--muted)">
+          <li>Suba o signaling server e informe o URL.</li>
+          <li>Compartilhe o mesmo room id com a outra pessoa.</li>
+          <li>Ao entrar, os peers se conectam e trocam posts pelo DataChannel.</li>
+        </ol>
+      </footer>
+    </aside>
+
+    <main class="panel">
+      <div class="compose">
+        <textarea id="messageInput" rows="3" placeholder="Escreva um post... (max 280 caracteres)" maxlength="280"></textarea>
+        <div style="display:flex;gap:8px">
+          <button id="postBtn" class="btn">Postar</button>
+          <button id="clearBtn" class="btn secondary">Limpar feed local</button>
+        </div>
+        <div class="status" id="localStatus">Feed local</div>
+      </div>
+
+      <div class="feed" id="feed"></div>
+    </main>
+  </div>
+
+  <script>
+  // ========== CONFIG ==========
+  // Substitua SIGNALING_SERVER pela URL do servidor WebSocket (ou informe no input da UI)
+  // O WebSocket deve aceitar mensagens JSON com {type, room, payload}
+  // ============================
+
+  const joinBtn = document.getElementById('joinBtn');
+  const leaveBtn = document.getElementById('leaveBtn');
+  const postBtn = document.getElementById('postBtn');
+  const clearBtn = document.getElementById('clearBtn');
+  const feed = document.getElementById('feed');
+  const roomInput = document.getElementById('roomId');
+  const usernameInput = document.getElementById('username');
+  const statusEl = document.getElementById('status');
+  const peersEl = document.getElementById('peers');
+  const signalUrlInput = document.getElementById('signalUrl');
+
+  let ws = null;
+  let pc = null; // RTCPeerConnection
+  let channel = null; // RTCDataChannel
+  let isConnected = false;
+  let peerCount = 0;
+
+  function logStatus(msg){ statusEl.textContent = 'Status: ' + msg; }
+  function setPeers(n){ peerCount = n; peersEl.textContent = 'Peers: ' + n; }
+
+  function addPost(author, text, ts = Date.now(), local=false){
+    const el = document.createElement('div'); el.className='post';
+    const time = new Date(ts).toLocaleString();
+    el.innerHTML = `<div class="meta"><strong>${escapeHtml(author)}</strong> • <span class="muted">${time}${local? ' • (local)' : ''}</span></div><div>${escapeHtml(text)}</div>`;
+    feed.insertBefore(el, feed.firstChild);
+  }
+
+  function escapeHtml(s){ return s.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;'); }
+
+  function connectSignaling(url, room){
+    ws = new WebSocket(url);
+    ws.addEventListener('open', ()=>{
+      logStatus('conectado ao signaling');
+      ws.send(JSON.stringify({ type:'join', room }));
+    });
+    ws.addEventListener('message', async (ev)=>{
+      const msg = JSON.parse(ev.data);
+      const { type, payload } = msg;
+      if (type === 'offer'){
+        await ensurePeerConnection();
+        await pc.setRemoteDescription(new RTCSessionDescription(payload));
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+        ws.send(JSON.stringify({ type:'answer', room, payload: pc.localDescription }));
+      } else if (type === 'answer'){
+        await pc.setRemoteDescription(new RTCSessionDescription(payload));
+      } else if (type === 'ice'){
+        try{ await pc.addIceCandidate(payload); }catch(e){console.warn('ice add failed', e);}
+      }
+    });
+    ws.addEventListener('close', ()=>{ logStatus('signaling desconectado'); });
+    ws.addEventListener('error', (e)=>{ logStatus('erro no signaling'); console.error(e); });
+  }
+
+  async function ensurePeerConnection(){
+    if (pc) return;
+    pc = new RTCPeerConnection({ iceServers:[{ urls: 'stun:stun.l.google.com:19302' }] });
+    pc.onicecandidate = (e)=>{ if (e.candidate && ws && ws.readyState===WebSocket.OPEN){ ws.send(JSON.stringify({ type:'ice', room:roomInput.value, payload: e.candidate })); } };
+    pc.onconnectionstatechange = ()=>{ logStatus('conexão: '+pc.connectionState); if(pc.connectionState==='connected'){ isConnected=true; } };
+    // Data channel handlers
+    if (!channel){
+      channel = pc.createDataChannel('posts');
+      setupDataChannel(channel);
+    }
+    pc.ondatachannel = (ev)=>{ channel = ev.channel; setupDataChannel(channel); };
+  }
+
+  function setupDataChannel(dc){
+    dc.onopen = ()=>{ logStatus('DataChannel aberto'); };
+    dc.onclose = ()=>{ logStatus('DataChannel fechado'); };
+    dc.onmessage = (ev)=>{ try{ const msg = JSON.parse(ev.data); if(msg.type==='post'){ addPost(msg.author, msg.text, msg.ts); } }catch(e){ console.warn('msg parse', e);} };
+  }
+
+  async function joinRoom(){
+    const room = roomInput.value.trim();
+    const signalUrl = signalUrlInput.value.trim();
+    if(!room || !signalUrl) return alert('Informe room e URL do signaling');
+    connectSignaling(signalUrl, room);
+    await ensurePeerConnection();
+    // iniciar oferta (caller)
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    // enviar offer via ws
+    ws.addEventListener('open', ()=>{ ws.send(JSON.stringify({ type:'offer', room, payload: pc.localDescription })); });
+    logStatus('esperando peers...');
+  }
+
+  function leaveRoom(){
+    if (channel) { try{ channel.close(); }catch(e){} channel=null; }
+    if (pc) { try{ pc.close(); }catch(e){} pc=null; }
+    if (ws) { try{ ws.close(); }catch(e){} ws=null; }
+    setPeers(0);
+    logStatus('desconectado');
+  }
+
+  function broadcastPost(text){
+    const author = usernameInput.value || 'Anon';
+    const payload = { type:'post', author, text, ts: Date.now() };
+    addPost(author, text, payload.ts, true);
+    // enviar pelo datachannel se aberto
+    if (channel && channel.readyState === 'open'){
+      channel.send(JSON.stringify(payload));
+    } else {
+      // Se não houver conexão P2P, também tentamos enviar via signaling (para que o servidor repasse)
+      if (ws && ws.readyState===WebSocket.OPEN){
+        ws.send(JSON.stringify({ type:'post', room: roomInput.value, payload }));
+      }
+    }
+  }
+
+  // Se servidor de signaling repassa 'post' para os outros, recebemos via ws
+  // Adicionar listener para mensagens do ws que contenham type 'post'
+  // (já implementado no connectSignaling — repassamos "type" desconhecido para o pc handling)
+
+  // UI events
+  joinBtn.onclick = ()=>{ joinRoom(); };
+  leaveBtn.onclick = ()=>{ leaveRoom(); };
+  postBtn.onclick = ()=>{ const text = document.getElementById('messageInput').value.trim(); if (!text) return; broadcastPost(text); document.getElementById('messageInput').value=''; };
+  clearBtn.onclick = ()=>{ feed.innerHTML=''; };
+
+  // ESCUTAR mensagens genéricas do signaling para posts e atualização de peers
+  // (Aqui tratamos mensagens "post" enviadas pelo servidor de signaling como fallback)
+  // Nota: o servidor de sinalização simples acima irá reenviar a mensagem para outros peers na sala
+  (function attachSignalingPostHandler(){
+    const originalConnect = connectSignaling;
+    connectSignaling = function(url, room){
+      originalConnect(url, room);
+      const oldWs = ws;
+      const onmsg = (ev)=>{
+        const msg = JSON.parse(ev.data);
+        if (msg.type==='post' && msg.payload){ addPost(msg.payload.author, msg.payload.text, msg.payload.ts); }
+      };
+      // espera o ws realmente existir
+      const waiter = setInterval(()=>{ if (ws){ ws.addEventListener('message', onmsg); clearInterval(waiter); } }, 100);
+    };
+  })();
+
+  // Pequeno helper para contar peers conectados via signaling (apenas heurística)
+  // Nosso signaling server minimal não envia contagem — assim que for necessário, amplie o servidor para informar.
+
+  // Fim do script
+  </script>
+</body>
+</html>
